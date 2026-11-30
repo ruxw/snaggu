@@ -94,10 +94,16 @@ def _is_mm(user_id: int, username: str = None) -> bool:
         return True
     if config.MM_USER_ID and user_id == config.MM_USER_ID:
         return True
-    if userbot.mm_user_id and user_id == userbot.mm_user_id:
+    if userbot.is_session_user(user_id):
         return True
-    if username and username.lower().lstrip("@") == config.MM_USERNAME.lower():
-        return True
+    if username:
+        un_l = username.lower().lstrip("@")
+        if un_l == config.MM_USERNAME.lower() or un_l == settings.get_mm_username().lower():
+            return True
+        if any(o.lower() == un_l for o in settings.get_owner_accounts()):
+            return True
+        if any(a["username"].lower() == un_l for a in settings.get_alt_accounts() if a.get("enabled", True)):
+            return True
     return False
 
 
@@ -305,6 +311,9 @@ async def _show_settings_dashboard(send_or_edit_fn):
             _btn("📢 Broadcast", "set:broadcast", BLUE),
         ],
         [
+            _btn("👤 Accounts & Sessions", "set:accounts", BLUE),
+        ],
+        [
             _btn("🧹 Clean GCs (/dlt)", "set:dlt", GREEN),
             _btn("🏆 Top Users (Leaderboard)", "set:leaderboard", GREEN),
         ],
@@ -313,15 +322,147 @@ async def _show_settings_dashboard(send_or_edit_fn):
         ],
     ])
 
+    active_sess = next((s for s in userbot.list_session_statuses() if s.get("is_active")), None)
+    sess_disp = f"@{active_sess['username']}" if active_sess and active_sess.get("username") else (active_sess.get("label") if active_sess else "Primary")
+    owner_disp = f"@{settings.get_mm_username()}"
+    alt_cnt = len([a for a in settings.get_alt_accounts() if a.get("enabled", True)])
+
     text = (
-        f"{emojis.EMOJI_SETTINGS} <b>@{config.MM_USERNAME} Settings</b>\n\n"
+        f"{emojis.EMOJI_SETTINGS} <b>@{esc(settings.get_mm_username())} Settings</b>\n\n"
         f"• 💰 <b>Fee:</b> <code>{esc(str(fee_disp))}</code>\n"
         f"• 🛡️ <b>FSM Mode:</b> <code>{esc(fsm_disp)}</code>\n"
         f"• 💳 <b>UPI:</b> <code>{esc(str(upi_id))}</code>\n"
+        f"• 👤 <b>GC Creator:</b> <code>{esc(sess_disp)}</code> | <b>Owner:</b> <code>{esc(owner_disp)}</code>\n"
+        f"• 👥 <b>Optional GC Alts:</b> <code>{alt_cnt} active</code>\n"
         f"• 📢 <b>Official:</b> {settings.get('mm_channel_url', 'Not set')}\n"
         f"• ⭐ <b>Vouch:</b> {settings.get('vouch_channel_url', 'Not set')}\n"
     )
     await send_or_edit_fn(text, reply_markup=kb, parse_mode=HTML, link_preview_options=NO_PREVIEW)
+
+
+async def _show_accounts_menu(send_or_edit_fn):
+    sessions_list = userbot.list_session_statuses()
+    active_sess = next((s for s in sessions_list if s.get("is_active")), None)
+    sess_disp = (
+        f"@{active_sess['username']}" if active_sess and active_sess.get("username")
+        else (active_sess.get("label") if active_sess else "Primary (.env)")
+    )
+    owner_un = settings.get_mm_username()
+    owner_tag = settings.get_owner_tag()
+    alts = settings.get_alt_accounts()
+    enabled_alts = [a for a in alts if a.get("enabled", True)]
+    fallback_on = bool(settings.get("auto_fallback_session", True))
+
+    kb = InlineKeyboardMarkup([
+        [_btn("🔄 Switch / Manage Sessions", "set:acc_sessions", BLUE)],
+        [_btn("👑 Owner Account (@username)", "set:acc_owners", GREEN)],
+        [_btn("👥 Optional GC Accounts", "set:acc_alts", GREEN)],
+        [_btn(f"🛡️ Auto-Fallback on Limit: {'ON' if fallback_on else 'OFF'}", "set:acc_toggle_fallback", GREEN if fallback_on else BLUE)],
+        [_btn("⬅️ Back to Settings", "set:main", BLUE), _btn("❌ Close", "set:close", RED)],
+    ])
+    text = (
+        "👤 <b>Accounts, Sessions & GC Roles</b>\n\n"
+        f"• 🔄 <b>Active GC Creator:</b> <code>{esc(sess_disp)}</code> ({len(sessions_list)} total)\n"
+        f"• 👑 <b>Owner Account:</b> @{esc(owner_un)} [Tag: <code>{esc(owner_tag)}</code>]\n"
+        f"• 👥 <b>Optional GC Alts:</b> <code>{len(enabled_alts)} enabled / {len(alts)} saved</code>\n"
+        f"• 🛡️ <b>Auto-Fallback on Limit:</b> <code>{'ON ✅' if fallback_on else 'OFF ❌'}</code>\n\n"
+        "<i>Switch creator sessions anytime when an account hits Telegram's GC creation limit. "
+        "Your Owner Account & Optional Alts are automatically invited & promoted with their custom tags.</i>"
+    )
+    await send_or_edit_fn(text, reply_markup=kb, parse_mode=HTML, link_preview_options=NO_PREVIEW)
+
+
+async def _show_sessions_menu(send_or_edit_fn):
+    sessions_list = userbot.list_session_statuses()
+    btns = []
+    for s in sessions_list:
+        sid = s["id"]
+        uname = f"@{s['username']}" if s.get("username") else (s.get("label") or sid)
+        if s.get("is_active"):
+            prefix = "✅"
+            suffix = " (Active)"
+        elif s.get("connected"):
+            prefix = "🟢"
+            suffix = " (Switch)"
+        else:
+            prefix = "🔴"
+            suffix = " (Offline)"
+        btns.append([_btn(f"{prefix} {uname}{suffix}", f"set:acc_switch:{sid}", GREEN if s.get("is_active") else BLUE)])
+
+    btns.append([_btn("🔑 Add StringSession", "set:acc_add_str", GREEN), _btn("📱 Phone + OTP", "set:acc_add_phone", GREEN)])
+    if any(not s.get("is_env") for s in sessions_list):
+        btns.append([_btn("🗑️ Remove Session", "set:acc_rm_sess_menu", RED)])
+    btns.append([_btn("⬅️ Back", "set:accounts", BLUE), _btn("❌ Close", "set:close", RED)])
+
+    text = (
+        "🔄 <b>Userbot Sessions (GC Creators)</b>\n\n"
+        "Tap any session below to switch which account creates new deal groups:\n"
+        "<i>✅ = Active | 🟢 = Connected | 🔴 = Offline</i>"
+    )
+    await send_or_edit_fn(text, reply_markup=InlineKeyboardMarkup(btns), parse_mode=HTML)
+
+
+async def _show_owners_menu(send_or_edit_fn):
+    owners = settings.get_owner_accounts()
+    active_owner = settings.get_mm_username()
+    owner_tag = settings.get_owner_tag()
+
+    btns = []
+    for i, o in enumerate(owners):
+        is_act = o.lower() == active_owner.lower()
+        btns.append([_btn(f"{'✅' if is_act else '👑'} @{o}{' (Active)' if is_act else ''}", f"set:acc_pick_owner:{i}", GREEN if is_act else BLUE)])
+
+    btns.append([_btn("➕ Add Owner @username", "set:acc_add_owner", GREEN), _btn(f"🏷️ Tag: {owner_tag}", "set:acc_owner_tag", BLUE)])
+    if len(owners) > 1:
+        btns.append([_btn("🗑️ Remove Owner", "set:acc_rm_owner_menu", RED)])
+    btns.append([_btn("⬅️ Back", "set:accounts", BLUE), _btn("❌ Close", "set:close", RED)])
+
+    text = (
+        "👑 <b>Owner Account (@username)</b>\n\n"
+        f"• <b>Active Owner:</b> @{esc(active_owner)}\n"
+        f"• <b>Admin Tag in GC:</b> <code>{esc(owner_tag)}</code>\n\n"
+        "Select which Owner Account is promoted & displayed in new deal groups:"
+    )
+    await send_or_edit_fn(text, reply_markup=InlineKeyboardMarkup(btns), parse_mode=HTML)
+
+
+async def _show_alts_menu(send_or_edit_fn):
+    alts = settings.get_alt_accounts()
+    btns = []
+    for i, a in enumerate(alts):
+        icon = "✅" if a.get("enabled", True) else "❌"
+        btns.append([_btn(f"{icon} @{a['username']} [{a['tag']}]", f"set:acc_alt_detail:{i}", BLUE)])
+
+    btns.append([_btn("➕ Add Optional Account", "set:acc_add_alt", GREEN)])
+    btns.append([_btn("⬅️ Back", "set:accounts", BLUE), _btn("❌ Close", "set:close", RED)])
+
+    text = (
+        "👥 <b>Optional Alternative GC Accounts</b>\n\n"
+        "These accounts are automatically invited & promoted in newly created deal GCs "
+        "with your custom admin tag.\n\n"
+        + ("<i>Tap an account to toggle ON/OFF, edit its tag, or remove it:</i>" if alts else "<i>No optional accounts added yet.</i>")
+    )
+    await send_or_edit_fn(text, reply_markup=InlineKeyboardMarkup(btns), parse_mode=HTML)
+
+
+async def _show_alt_detail(send_or_edit_fn, idx: int):
+    alts = settings.get_alt_accounts()
+    if not (0 <= idx < len(alts)):
+        await _show_alts_menu(send_or_edit_fn)
+        return
+    a = alts[idx]
+    enabled = bool(a.get("enabled", True))
+    kb = InlineKeyboardMarkup([
+        [_btn(f"🔄 Status: {'Enabled ✅' if enabled else 'Disabled ❌'}", f"set:acc_alt_toggle:{idx}", GREEN if enabled else BLUE)],
+        [_btn("🏷️ Edit Custom Tag", f"set:acc_alt_tag:{idx}", BLUE), _btn("🗑️ Remove", f"set:acc_alt_rm:{idx}", RED)],
+        [_btn("⬅️ Back to Optional GCs", "set:acc_alts", BLUE), _btn("❌ Close", "set:close", RED)],
+    ])
+    text = (
+        f"👥 <b>Optional Account: @{esc(a['username'])}</b>\n\n"
+        f"• <b>Custom Tag:</b> <code>{esc(a['tag'])}</code>\n"
+        f"• <b>Status:</b> {'Enabled ✅' if enabled else 'Disabled ❌'}"
+    )
+    await send_or_edit_fn(text, reply_markup=kb, parse_mode=HTML)
 
 
 async def settings_callback(update, ctx):
@@ -338,6 +479,7 @@ async def settings_callback(update, ctx):
     if action == "cancel_input":
         await q.answer("Operation cancelled.")
         _admin_sessions.pop(user.id, None)
+        await userbot.cancel_phone_login(user.id)
         try:
             await q.message.delete()
         except Exception:
@@ -934,6 +1076,209 @@ async def settings_callback(update, ctx):
             reply_markup=kb,
             parse_mode=HTML,
         )
+
+    elif action == "accounts":
+        await q.answer()
+        await _show_accounts_menu(q.edit_message_text)
+
+    elif action == "acc_toggle_fallback":
+        cur = bool(settings.get("auto_fallback_session", True))
+        await settings.set_setting("auto_fallback_session", not cur)
+        await q.answer(f"Auto-Fallback {'Enabled' if not cur else 'Disabled'}!")
+        await _show_accounts_menu(q.edit_message_text)
+
+    elif action == "acc_sessions":
+        await q.answer()
+        await _show_sessions_menu(q.edit_message_text)
+
+    elif action == "acc_switch":
+        sid = parts[2]
+        try:
+            meta = await userbot.switch_active_session(sid)
+            un = f"@{meta['username']}" if meta.get("username") else (meta.get("label") or sid)
+            await q.answer(f"Switched GC creator to {un}!", show_alert=True)
+        except Exception as e:
+            await q.answer(f"❌ Switch failed: {e}", show_alert=True)
+        await _show_sessions_menu(q.edit_message_text)
+
+    elif action == "acc_add_str":
+        await q.answer()
+        _admin_sessions[user.id] = {"action": "acc_add_str"}
+        kb = InlineKeyboardMarkup([
+            [_btn("⬅️ Back to Sessions", "set:acc_sessions", BLUE), _btn("❌ Cancel", "set:cancel_input", RED)],
+        ])
+        await q.message.reply_text(
+            "🔑 <b>Add Account via StringSession</b>\n\n"
+            "Paste the Telethon <code>StringSession</code> below.\n"
+            "<i>Tip: You can generate one using <code>gen_session.py</code> or use Phone + OTP login instead.</i>",
+            reply_markup=kb,
+            parse_mode=HTML,
+        )
+
+    elif action == "acc_add_phone":
+        await q.answer()
+        _admin_sessions[user.id] = {"action": "acc_add_phone"}
+        kb = InlineKeyboardMarkup([
+            [_btn("⬅️ Back to Sessions", "set:acc_sessions", BLUE), _btn("❌ Cancel", "set:cancel_input", RED)],
+        ])
+        await q.message.reply_text(
+            "📱 <b>Add Account via Phone + OTP</b>\n\n"
+            "Send the phone number with country code (e.g. <code>+919876543210</code>):",
+            reply_markup=kb,
+            parse_mode=HTML,
+        )
+
+    elif action == "acc_rm_sess_menu":
+        await q.answer()
+        sessions_list = [s for s in userbot.list_session_statuses() if not s.get("is_env")]
+        if not sessions_list:
+            await q.answer("No removable sessions added yet.", show_alert=True)
+            return
+        btns = []
+        for s in sessions_list:
+            label = f"@{s['username']}" if s.get("username") else (s.get("label") or s["id"])
+            btns.append([_btn(f"🗑️ Remove {label}", f"set:acc_rm_sess:{s['id']}", RED)])
+        btns.append([_btn("⬅️ Back", "set:acc_sessions", BLUE), _btn("❌ Close", "set:close", RED)])
+        await q.edit_message_text(
+            "🗑️ <b>Remove a Saved Session</b>\n\nTap a session to disconnect and remove it:",
+            reply_markup=InlineKeyboardMarkup(btns),
+            parse_mode=HTML,
+        )
+
+    elif action == "acc_rm_sess":
+        sid = parts[2]
+        try:
+            await userbot.remove_session(sid)
+            await q.answer("Session removed!", show_alert=True)
+        except Exception as e:
+            await q.answer(f"❌ {e}", show_alert=True)
+        await _show_sessions_menu(q.edit_message_text)
+
+    elif action == "acc_owners":
+        await q.answer()
+        await _show_owners_menu(q.edit_message_text)
+
+    elif action == "acc_pick_owner":
+        idx = int(parts[2])
+        owners = settings.get_owner_accounts()
+        if 0 <= idx < len(owners):
+            chosen = await settings.set_active_owner(owners[idx])
+            await q.answer(f"Active Owner set to @{chosen}!", show_alert=True)
+        else:
+            await q.answer("Owner not found.", show_alert=True)
+        await _show_owners_menu(q.edit_message_text)
+
+    elif action == "acc_add_owner":
+        await q.answer()
+        _admin_sessions[user.id] = {"action": "acc_add_owner"}
+        kb = InlineKeyboardMarkup([
+            [_btn("⬅️ Back to Owners", "set:acc_owners", BLUE), _btn("❌ Cancel", "set:cancel_input", RED)],
+        ])
+        await q.message.reply_text(
+            "👑 <b>Add / Set Owner Account</b>\n\n"
+            "Send the Owner Account <code>@username</code> (e.g. <code>@xenyy</code>):",
+            reply_markup=kb,
+            parse_mode=HTML,
+        )
+
+    elif action == "acc_owner_tag":
+        await q.answer()
+        _admin_sessions[user.id] = {"action": "acc_owner_tag"}
+        kb = InlineKeyboardMarkup([
+            [_btn("⬅️ Back to Owners", "set:acc_owners", BLUE), _btn("❌ Cancel", "set:cancel_input", RED)],
+        ])
+        await q.message.reply_text(
+            "🏷️ <b>Set Owner Admin Tag</b>\n\n"
+            f"Current Tag: <code>{esc(settings.get_owner_tag())}</code>\n"
+            "Send the new admin tag for the Owner Account in deal GCs (max 16 chars, e.g. <code>MM</code>, <code>OWNER</code>, <code>ESCROW</code>):",
+            reply_markup=kb,
+            parse_mode=HTML,
+        )
+
+    elif action == "acc_rm_owner_menu":
+        await q.answer()
+        owners = settings.get_owner_accounts()
+        if len(owners) <= 1:
+            await q.answer("At least one owner account must remain.", show_alert=True)
+            return
+        btns = [[_btn(f"🗑️ Remove @{o}", f"set:acc_rm_owner:{i}", RED)] for i, o in enumerate(owners)]
+        btns.append([_btn("⬅️ Back", "set:acc_owners", BLUE), _btn("❌ Close", "set:close", RED)])
+        await q.edit_message_text(
+            "🗑️ <b>Remove Owner Account</b>\n\nTap an account to remove it from the saved list:",
+            reply_markup=InlineKeyboardMarkup(btns),
+            parse_mode=HTML,
+        )
+
+    elif action == "acc_rm_owner":
+        idx = int(parts[2])
+        owners = settings.get_owner_accounts()
+        if 0 <= idx < len(owners) and len(owners) > 1:
+            removed_un = owners[idx]
+            await settings.remove_owner_account(removed_un)
+            await q.answer(f"Removed @{removed_un}", show_alert=True)
+        else:
+            await q.answer("Cannot remove.", show_alert=True)
+        await _show_owners_menu(q.edit_message_text)
+
+    elif action == "acc_alts":
+        await q.answer()
+        await _show_alts_menu(q.edit_message_text)
+
+    elif action == "acc_add_alt":
+        await q.answer()
+        _admin_sessions[user.id] = {"action": "acc_add_alt_user"}
+        kb = InlineKeyboardMarkup([
+            [_btn("⬅️ Back to Optional GCs", "set:acc_alts", BLUE), _btn("❌ Cancel", "set:cancel_input", RED)],
+        ])
+        await q.message.reply_text(
+            "👥 <b>Add Optional Alternative Account</b>\n\n"
+            "Send the <code>@username</code> of the account to add & promote in newly created deal GCs:",
+            reply_markup=kb,
+            parse_mode=HTML,
+        )
+
+    elif action == "acc_alt_detail":
+        await q.answer()
+        idx = int(parts[2])
+        await _show_alt_detail(q.edit_message_text, idx)
+
+    elif action == "acc_alt_toggle":
+        idx = int(parts[2])
+        alts = settings.get_alt_accounts()
+        if 0 <= idx < len(alts):
+            updated = await settings.toggle_alt_account(alts[idx]["username"])
+            state = "Enabled ✅" if updated and updated.get("enabled") else "Disabled ❌"
+            await q.answer(f"@{alts[idx]['username']} {state}")
+        await _show_alt_detail(q.edit_message_text, idx)
+
+    elif action == "acc_alt_tag":
+        idx = int(parts[2])
+        alts = settings.get_alt_accounts()
+        if not (0 <= idx < len(alts)):
+            await q.answer("Account not found.", show_alert=True)
+            return
+        await q.answer()
+        target_un = alts[idx]["username"]
+        _admin_sessions[user.id] = {"action": "acc_edit_alt_tag", "username": target_un}
+        kb = InlineKeyboardMarkup([
+            [_btn("⬅️ Back", f"set:acc_alt_detail:{idx}", BLUE), _btn("❌ Cancel", "set:cancel_input", RED)],
+        ])
+        await q.message.reply_text(
+            f"🏷️ <b>Edit Admin Tag for @{esc(target_un)}</b>\n\n"
+            f"Current Tag: <code>{esc(alts[idx]['tag'])}</code>\n"
+            "Send any tag you wish (max 16 chars, e.g. <code>ALT MM</code>, <code>STAFF</code>, <code>BACKUP</code>):",
+            reply_markup=kb,
+            parse_mode=HTML,
+        )
+
+    elif action == "acc_alt_rm":
+        idx = int(parts[2])
+        alts = settings.get_alt_accounts()
+        if 0 <= idx < len(alts):
+            un = alts[idx]["username"]
+            await settings.remove_alt_account(un)
+            await q.answer(f"Removed @{un}", show_alert=True)
+        await _show_alts_menu(q.edit_message_text)
 
     elif action == "edit":
         await q.answer()
@@ -1821,6 +2166,8 @@ async def mm_dm_cmd(update, ctx):
         "created_via": "bot_dm_mm",
         "group_chat_id": info.chat_id,
         "invite_link": info.invite_link,
+        "creator_session_id": getattr(info, "session_id", "env_default"),
+        "creator_user_id": getattr(info, "creator_user_id", None),
         "dm_user_id": user.id,
         "dm_username": user.username,
         "buyer_id": None,
@@ -2838,7 +3185,9 @@ async def ai_cmd(update, ctx):
 
     chat_messages = []
     try:
-        chat_messages = await userbot.get_recent_messages(msg.chat_id, limit=35)
+        chat_messages = await userbot.get_recent_messages(
+            msg.chat_id, limit=35, session_id=deal.get("creator_session_id")
+        )
     except Exception as e:
         log.warning("Could not fetch messages from userbot: %s", e)
 
@@ -2894,7 +3243,9 @@ async def ai_callback(update, ctx):
 
         chat_messages = []
         try:
-            chat_messages = await userbot.get_recent_messages(q.message.chat_id, limit=35)
+            chat_messages = await userbot.get_recent_messages(
+                q.message.chat_id, limit=35, session_id=deal.get("creator_session_id")
+            )
         except Exception as e:
             log.warning("Could not fetch messages from userbot: %s", e)
 
@@ -3658,8 +4009,11 @@ async def on_chat_member_update(update, ctx):
     if old_status in joined_statuses:
         return  # user was already in the group (e.g. role/title change)
 
-    # Allow Middleman
+    # Allow Middleman (and auto-promote owner / optional alt accounts if they joined via invite link)
     if _is_mm(new_user.id, new_user.username):
+        await userbot.promote_gc_account(
+            chat.id, new_user.id, new_user.username, session_id=deal.get("creator_session_id")
+        )
         return
 
     # If deal is closed, do NOT kick - mute only
@@ -4156,6 +4510,148 @@ async def on_private_message(update, ctx):
                 await msg.reply_text(f"✅ Setting <b>{field}</b> updated!", parse_mode=HTML)
                 return
 
+            elif action == "acc_add_str":
+                try:
+                    meta = await userbot.add_session_from_string(val)
+                    del _admin_sessions[user.id]
+                    sid = meta["id"]
+                    un = f"@{meta['username']}" if meta.get("username") else meta.get("label", sid)
+                    kb = InlineKeyboardMarkup([
+                        [_btn(f"🔄 Switch to {un} Now", f"set:acc_switch:{sid}", GREEN)],
+                        [_btn("👤 Accounts Menu", "set:accounts", BLUE)],
+                    ])
+                    await msg.reply_text(
+                        f"✅ <b>Session Added!</b>\n\n"
+                        f"• Account: <b>{esc(un)}</b> (<code>{meta['user_id']}</code>)\n"
+                        "Tap below to make it the active GC creator:",
+                        reply_markup=kb,
+                        parse_mode=HTML,
+                    )
+                except Exception as e:
+                    await msg.reply_text(f"❌ Could not add session: <code>{esc(str(e))}</code>\nTry again or send /cancel.", parse_mode=HTML)
+                return
+
+            elif action == "acc_add_phone":
+                try:
+                    await userbot.start_phone_login(user.id, val)
+                    _admin_sessions[user.id] = {"action": "acc_phone_otp"}
+                    await msg.reply_text(
+                        "📩 <b>OTP Sent!</b>\n\n"
+                        "Enter the verification code sent to your Telegram account (e.g. <code>12345</code>):",
+                        parse_mode=HTML,
+                    )
+                except Exception as e:
+                    await msg.reply_text(f"❌ Failed to send OTP: <code>{esc(str(e))}</code>\nTry again or send /cancel.", parse_mode=HTML)
+                return
+
+            elif action == "acc_phone_otp":
+                try:
+                    res = await userbot.complete_phone_login(user.id, code=val)
+                    if res.get("status") == "2fa_required":
+                        _admin_sessions[user.id] = {"action": "acc_phone_2fa"}
+                        await msg.reply_text("🔐 <b>2FA Password Required</b>\n\nPlease enter your Telegram 2FA cloud password:", parse_mode=HTML)
+                        return
+                    meta = res["account"]
+                    del _admin_sessions[user.id]
+                    sid = meta["id"]
+                    un = f"@{meta['username']}" if meta.get("username") else meta.get("label", sid)
+                    kb = InlineKeyboardMarkup([
+                        [_btn(f"🔄 Switch to {un} Now", f"set:acc_switch:{sid}", GREEN)],
+                        [_btn("👤 Accounts Menu", "set:accounts", BLUE)],
+                    ])
+                    await msg.reply_text(
+                        f"✅ <b>Logged In & Session Saved!</b>\n\n"
+                        f"• Account: <b>{esc(un)}</b> (<code>{meta['user_id']}</code>)",
+                        reply_markup=kb,
+                        parse_mode=HTML,
+                    )
+                except Exception as e:
+                    await msg.reply_text(f"❌ Login error: <code>{esc(str(e))}</code>\nTry again or send /cancel.", parse_mode=HTML)
+                return
+
+            elif action == "acc_phone_2fa":
+                try:
+                    res = await userbot.complete_phone_login(user.id, password=val)
+                    meta = res["account"]
+                    del _admin_sessions[user.id]
+                    sid = meta["id"]
+                    un = f"@{meta['username']}" if meta.get("username") else meta.get("label", sid)
+                    kb = InlineKeyboardMarkup([
+                        [_btn(f"🔄 Switch to {un} Now", f"set:acc_switch:{sid}", GREEN)],
+                        [_btn("👤 Accounts Menu", "set:accounts", BLUE)],
+                    ])
+                    await msg.reply_text(
+                        f"✅ <b>Logged In & Session Saved!</b>\n\n"
+                        f"• Account: <b>{esc(un)}</b> (<code>{meta['user_id']}</code>)",
+                        reply_markup=kb,
+                        parse_mode=HTML,
+                    )
+                except Exception as e:
+                    await msg.reply_text(f"❌ 2FA error: <code>{esc(str(e))}</code>\nTry again or send /cancel.", parse_mode=HTML)
+                return
+
+            elif action == "acc_add_owner":
+                try:
+                    chosen = await settings.add_owner_account(val, select=True)
+                    del _admin_sessions[user.id]
+                    await msg.reply_text(
+                        f"✅ <b>Owner Account Set!</b>\n\n"
+                        f"• Active Owner: <b>@{esc(chosen)}</b>\n"
+                        f"• Tag: <code>{esc(settings.get_owner_tag())}</code>",
+                        parse_mode=HTML,
+                    )
+                except Exception as e:
+                    await msg.reply_text(f"❌ {esc(str(e))}\nTry again or /cancel.", parse_mode=HTML)
+                return
+
+            elif action == "acc_owner_tag":
+                new_tag = await settings.set_owner_tag(val)
+                del _admin_sessions[user.id]
+                await msg.reply_text(
+                    f"✅ <b>Owner Admin Tag Updated!</b>\n\nNew Tag: <code>{esc(new_tag)}</code>",
+                    parse_mode=HTML,
+                )
+                return
+
+            elif action == "acc_add_alt_user":
+                cu = val.strip().lstrip("@")
+                if not cu or " " in cu:
+                    await msg.reply_text("❌ Please enter a valid <code>@username</code> (no spaces), or /cancel:", parse_mode=HTML)
+                    return
+                _admin_sessions[user.id] = {"action": "acc_add_alt_tag", "username": cu}
+                await msg.reply_text(
+                    f"🏷️ <b>Set Custom Tag for @{esc(cu)}</b>\n\n"
+                    "Send any admin tag you wish (max 16 chars, e.g. <code>ALT MM</code>, <code>STAFF</code>, <code>BACKUP</code>):",
+                    parse_mode=HTML,
+                )
+                return
+
+            elif action == "acc_add_alt_tag":
+                alt_un = admin_sess["username"]
+                entry = await settings.add_alt_account(alt_un, val)
+                del _admin_sessions[user.id]
+                await msg.reply_text(
+                    f"✅ <b>Optional Account Added!</b>\n\n"
+                    f"• Account: <b>@{esc(entry['username'])}</b>\n"
+                    f"• Custom Tag: <code>{esc(entry['tag'])}</code>\n"
+                    "It will now be automatically invited & promoted in new deal groups.",
+                    parse_mode=HTML,
+                )
+                return
+
+            elif action == "acc_edit_alt_tag":
+                alt_un = admin_sess["username"]
+                entry = await settings.update_alt_tag(alt_un, val)
+                del _admin_sessions[user.id]
+                if entry:
+                    await msg.reply_text(
+                        f"✅ Tag updated for <b>@{esc(entry['username'])}</b> → <code>{esc(entry['tag'])}</code>",
+                        parse_mode=HTML,
+                    )
+                else:
+                    await msg.reply_text("❌ Account not found.")
+                return
+
             elif action == "livechat_reply":
                 target_uid = admin_sess["target_uid"]
                 del _admin_sessions[user.id]
@@ -4634,10 +5130,10 @@ async def execute_cleanup(bot, owner_id: int, limit: Optional[int], status_msg=N
             except Exception:
                 pass
 
-            # 2. Permanently destroy the group via middleman's userbot account (deletes for all & frees MM group limit)
+            # 2. Permanently destroy the group via creator's userbot account (deletes for all & frees MM group limit)
             destroyed = False
             try:
-                destroyed = await userbot.delete_deal_group(gid)
+                destroyed = await userbot.delete_deal_group(gid, session_id=deal.get("creator_session_id"))
             except Exception as e:
                 log.warning("Userbot group deletion attempt failed for deal %s: %s", deal_no, e)
 

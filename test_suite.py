@@ -567,6 +567,145 @@ def run_tests():
     assert "/edeal" in prompt
     print("✓ FSM mode (no spam) and clean deal prompt verified.")
 
+    # 25. Multi-Session, Owner Account & Optional Alt GC Accounts
+    print("\n--- 25. Testing Multi-Session, Owner Account & Optional Alt GC Accounts ---")
+    import userbot
+    from telethon import functions, types
+    from telethon.errors import FloodWaitError
+
+    orig_owners = list(settings.get_owner_accounts())
+    orig_active_owner = settings.get_mm_username()
+    orig_owner_tag = settings.get_owner_tag()
+    orig_alts = list(settings.get_alt_accounts())
+
+    async def _test_accounts_and_sessions():
+        # Owner account management
+        chosen = await settings.add_owner_account("@custom_owner", select=True)
+        assert chosen == "custom_owner"
+        assert settings.get_mm_username() == "custom_owner"
+        await settings.set_owner_tag("BOSS")
+        assert settings.get_owner_tag() == "BOSS"
+        assert "Deal #99 | @custom_owner" == settings.render_gc_title("#99")
+
+        # Optional alt accounts management + 16-char Telegram tag limit
+        alt1 = await settings.add_alt_account("@alt_escrow", "ALT_MM_1234567890_EXTRA")
+        assert alt1["username"] == "alt_escrow"
+        assert len(alt1["tag"]) == 16
+        assert alt1["enabled"] is True
+
+        await settings.add_alt_account("@disabled_alt", "HIDDEN")
+        await settings.toggle_alt_account("disabled_alt")
+
+        # _is_mm checks
+        assert handlers._is_mm(999999, "custom_owner") is True
+        assert handlers._is_mm(999999, "alt_escrow") is True
+        assert handlers._is_mm(999999, "disabled_alt") is False
+
+        # Mocked Telethon multi-session create_deal_group + auto-fallback on limit
+        class _FakeUser:
+            def __init__(self, uid, un):
+                self.id = uid
+                self.username = un
+                self.first_name = un
+
+        class _FakeChan:
+            def __init__(self, cid):
+                self.id = cid
+                self.channel_id = cid
+                self.access_hash = 123
+
+        class _FakeClient:
+            def __init__(self, uid, un, fail_limit=False):
+                self._me = _FakeUser(uid, un)
+                self._fail_limit = fail_limit
+                self.admin_promotions = []
+
+            def is_connected(self):
+                return True
+
+            async def get_me(self):
+                return self._me
+
+            async def get_input_entity(self, target):
+                if target == "me":
+                    return self._me
+                if isinstance(target, _FakeChan):
+                    return target
+                return _FakeUser(abs(hash(str(target))) % 100000, str(target).lstrip("@"))
+
+            async def __call__(self, req):
+                if isinstance(req, functions.channels.CreateChannelRequest):
+                    if self._fail_limit:
+                        raise FloodWaitError(request=req, capture=30)
+                    chan = types.Channel(
+                        id=777,
+                        title=req.title,
+                        photo=types.ChatPhotoEmpty(),
+                        date=None,
+                        access_hash=123,
+                    )
+                    return type("Res", (), {"chats": [chan]})()
+                if isinstance(req, functions.channels.EditAdminRequest):
+                    un = getattr(req.user_id, "username", str(req.user_id))
+                    self.admin_promotions.append((un, req.rank))
+                    return True
+                if isinstance(req, functions.messages.ExportChatInviteRequest):
+                    return type("Inv", (), {"link": "https://t.me/+testfallback"})()
+                if isinstance(req, functions.messages.GetDialogFiltersRequest):
+                    return []
+                return True
+
+        old_clients = dict(userbot._clients)
+        old_meta = dict(userbot._client_meta)
+        old_active = userbot.active_session_id
+        old_client = userbot.client
+        old_uid = userbot.mm_user_id
+        try:
+            c_limited = _FakeClient(111, "burner_limited", fail_limit=True)
+            c_healthy = _FakeClient(222, "burner_healthy", fail_limit=False)
+            userbot._clients.clear()
+            userbot._clients["env_default"] = c_limited
+            userbot._clients["sess_222"] = c_healthy
+            userbot._client_meta["env_default"] = {"id": "env_default", "user_id": 111, "username": "burner_limited", "is_env": True}
+            userbot._client_meta["sess_222"] = {"id": "sess_222", "user_id": 222, "username": "burner_healthy", "is_env": False}
+            userbot.active_session_id = "env_default"
+            userbot.client = c_limited
+            userbot.mm_user_id = 111
+
+            assert userbot.is_session_user(222) is True
+            assert handlers._is_mm(222, None) is True
+
+            settings._cache["auto_fallback_session"] = True
+            info = await userbot.create_deal_group("Test Deal GC", "my_mm_bot")
+            assert info.session_id == "sess_222"
+            assert info.creator_user_id == 222
+            assert info.invite_link == "https://t.me/+testfallback"
+
+            # Verify bot, creator, owner, and enabled alt (not disabled alt) were promoted with custom tags
+            promoted = dict(c_healthy.admin_promotions)
+            assert promoted.get("my_mm_bot") == "MM BOT"
+            assert promoted.get("burner_healthy") == "MM"
+            assert promoted.get("custom_owner") == "BOSS"
+            assert promoted.get("alt_escrow") == "ALT_MM_123456789"
+            assert "disabled_alt" not in promoted
+        finally:
+            userbot._clients.clear()
+            userbot._clients.update(old_clients)
+            userbot._client_meta.clear()
+            userbot._client_meta.update(old_meta)
+            userbot.active_session_id = old_active
+            userbot.client = old_client
+            userbot.mm_user_id = old_uid
+
+    asyncio.run(_test_accounts_and_sessions())
+
+    # Restore original settings cache
+    settings._cache["owner_accounts"] = orig_owners
+    settings._cache["active_owner_username"] = orig_active_owner
+    settings._cache["owner_tag"] = orig_owner_tag
+    settings._cache["alt_accounts"] = orig_alts
+    print("✓ Multi-session switching, auto-fallback, owner @username, and optional alt GC tags verified.")
+
     print("\n===================================")
     print("🎉 ALL TEST SUITE ASSERTIONS PASSED!")
     print("===================================")

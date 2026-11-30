@@ -112,6 +112,8 @@ async def finalize_deal(app, deal):
             "status": "instant_confirmation_pending",
             "group_chat_id": info.chat_id,
             "invite_link": info.invite_link,
+            "creator_session_id": getattr(info, "session_id", "env_default"),
+            "creator_user_id": getattr(info, "creator_user_id", None),
             "pinned_message_id": msg.message_id,
             "pinned_deal_info_id": msg.message_id,
             "tat_started_at": utcnow(),
@@ -162,7 +164,7 @@ async def init_instant_deal_room(app, deal):
 
     welcome_text = (
         f"🤝 <b>Deal #{config.DEAL_ID_PREFIX}{dno}</b>\n\n"
-        f"Escrower: @{config.MM_USERNAME}\n\n"
+        f"Escrower: @{settings.get_mm_username()}\n\n"
         "Both parties, confirm your roles below:"
     )
 
@@ -286,7 +288,7 @@ async def mute_deal_participants(bot, chat_id, buyer_id: int = None, seller_id: 
     )
     mm_ids = {userbot.mm_user_id, config.MM_USER_ID} | getattr(config, "MM_USER_IDS", set())
     for uid in (buyer_id, seller_id):
-        if uid and uid not in mm_ids:
+        if uid and uid not in mm_ids and not userbot.is_session_user(uid):
             try:
                 await bot.restrict_chat_member(chat_id, uid, permissions=mute_perm)
             except Exception as e:

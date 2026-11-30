@@ -233,6 +233,14 @@ def _get_defaults() -> Dict[str, Any]:
         "templates": dict(DEFAULT_TEMPLATES),
         "crypto_wallets": {},
         "active_ad": {"text": "", "enabled": False},
+        # Multi-session, owner account, and optional alt GC accounts
+        "userbot_sessions": [],
+        "active_session_id": "env_default",
+        "auto_fallback_session": True,
+        "owner_accounts": [config.MM_USERNAME] if config.MM_USERNAME else [],
+        "active_owner_username": config.MM_USERNAME,
+        "owner_tag": "MM",
+        "alt_accounts": [],
     }
 
 
@@ -311,7 +319,7 @@ async def reset_template(name: str):
 
 def render_template(name: str, **kwargs) -> str:
     raw = get_template(name)
-    kwargs.setdefault("mm", config.MM_USERNAME)
+    kwargs.setdefault("mm", get_mm_username())
     kwargs.setdefault("channel_url", get("mm_channel_url", config.CHANNEL_URL))
     kwargs.setdefault("vouch_channel", get("vouch_channel_url", config.CHANNEL_URL))
     return safe_format(raw, **kwargs)
@@ -332,7 +340,7 @@ def preview_template(name: str) -> str:
         "duration": "1 hour",
         "title": "MM 1042 $ hold",
         "deal_type": "Instagram Account 50k",
-        "mm": config.MM_USERNAME,
+        "mm": get_mm_username(),
         "vouch_channel": get("vouch_channel_url", config.CHANNEL_URL),
         "channel_url": get("mm_channel_url", config.CHANNEL_URL),
     }
@@ -385,7 +393,7 @@ def render_gc_title(
     title = safe_format(
         tmpl,
         label=label or f"#{internal_no or 1}",
-        mm=config.MM_USERNAME,
+        mm=get_mm_username(),
         buyer=buyer.lstrip("@"),
         seller=seller.lstrip("@"),
         amount=amount,
@@ -408,5 +416,179 @@ def render_vouch(deal: dict) -> str:
         buyer=deal.get("buyer_username") or "Anonymous",
         seller=deal.get("seller_username") or "Anonymous",
         vouch_channel=get("vouch_channel_url", config.CHANNEL_URL),
-        mm=config.MM_USERNAME,
+        mm=get_mm_username(),
     )
+
+
+# ---------------------------------------------------------------- Accounts, Owners & Alt GC Accounts
+def _clean_username(username: str) -> str:
+    return (username or "").strip().lstrip("@")
+
+
+def _clean_tag(tag: str, default: str = "MM") -> str:
+    cleaned = (tag or "").strip()
+    if not cleaned:
+        cleaned = default
+    return cleaned[:16]  # Telegram admin custom rank limit is 16 characters
+
+
+def get_mm_username() -> str:
+    active = _clean_username(get("active_owner_username", "") or "")
+    return active or config.MM_USERNAME
+
+
+def get_owner_tag() -> str:
+    return _clean_tag(get("owner_tag", "MM"), default="MM")
+
+
+def get_owner_accounts() -> List[str]:
+    raw = list(get("owner_accounts", []) or [])
+    seen = set()
+    out = []
+    for u in raw:
+        cu = _clean_username(u)
+        if cu and cu.lower() not in seen:
+            seen.add(cu.lower())
+            out.append(cu)
+    active = get_mm_username()
+    if active and active.lower() not in seen:
+        out.insert(0, active)
+    return out
+
+
+async def add_owner_account(username: str, select: bool = True) -> str:
+    cu = _clean_username(username)
+    if not cu:
+        raise ValueError("Owner username cannot be empty.")
+    owners = get_owner_accounts()
+    existing = next((o for o in owners if o.lower() == cu.lower()), None)
+    if not existing:
+        owners.append(cu)
+        await set_setting("owner_accounts", owners)
+        existing = cu
+    if select:
+        await set_setting("active_owner_username", existing)
+    return existing
+
+
+async def set_active_owner(username: str) -> str:
+    return await add_owner_account(username, select=True)
+
+
+async def remove_owner_account(username: str) -> bool:
+    cu = _clean_username(username).lower()
+    owners = get_owner_accounts()
+    filtered = [o for o in owners if o.lower() != cu]
+    if len(filtered) == len(owners):
+        return False
+    await set_setting("owner_accounts", filtered)
+    if get_mm_username().lower() == cu:
+        new_active = filtered[0] if filtered else config.MM_USERNAME
+        await set_setting("active_owner_username", new_active)
+    return True
+
+
+async def set_owner_tag(tag: str) -> str:
+    cleaned = _clean_tag(tag, default="MM")
+    await set_setting("owner_tag", cleaned)
+    return cleaned
+
+
+def get_alt_accounts() -> List[Dict[str, Any]]:
+    raw = list(get("alt_accounts", []) or [])
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        cu = _clean_username(item.get("username", ""))
+        if not cu or cu.lower() in seen:
+            continue
+        seen.add(cu.lower())
+        out.append({
+            "username": cu,
+            "tag": _clean_tag(item.get("tag", "ALT MM"), default="ALT MM"),
+            "enabled": bool(item.get("enabled", True)),
+        })
+    return out
+
+
+async def add_alt_account(username: str, tag: str = "ALT MM") -> Dict[str, Any]:
+    cu = _clean_username(username)
+    if not cu:
+        raise ValueError("Username cannot be empty.")
+    ctag = _clean_tag(tag, default="ALT MM")
+    alts = get_alt_accounts()
+    updated = False
+    entry = {"username": cu, "tag": ctag, "enabled": True}
+    for i, a in enumerate(alts):
+        if a["username"].lower() == cu.lower():
+            alts[i] = entry
+            updated = True
+            break
+    if not updated:
+        alts.append(entry)
+    await set_setting("alt_accounts", alts)
+    return entry
+
+
+async def toggle_alt_account(username: str) -> Optional[Dict[str, Any]]:
+    cu = _clean_username(username).lower()
+    alts = get_alt_accounts()
+    for a in alts:
+        if a["username"].lower() == cu:
+            a["enabled"] = not a["enabled"]
+            await set_setting("alt_accounts", alts)
+            return a
+    return None
+
+
+async def update_alt_tag(username: str, tag: str) -> Optional[Dict[str, Any]]:
+    cu = _clean_username(username).lower()
+    ctag = _clean_tag(tag, default="ALT MM")
+    alts = get_alt_accounts()
+    for a in alts:
+        if a["username"].lower() == cu:
+            a["tag"] = ctag
+            await set_setting("alt_accounts", alts)
+            return a
+    return None
+
+
+async def remove_alt_account(username: str) -> bool:
+    cu = _clean_username(username).lower()
+    alts = get_alt_accounts()
+    filtered = [a for a in alts if a["username"].lower() != cu]
+    if len(filtered) == len(alts):
+        return False
+    await set_setting("alt_accounts", filtered)
+    return True
+
+
+def get_userbot_sessions() -> List[Dict[str, Any]]:
+    raw = list(get("userbot_sessions", []) or [])
+    return [dict(s) for s in raw if isinstance(s, dict) and s.get("id") and s.get("session_string")]
+
+
+async def save_userbot_session(entry: Dict[str, Any]):
+    sessions_list = get_userbot_sessions()
+    replaced = False
+    for i, s in enumerate(sessions_list):
+        if s["id"] == entry["id"] or (entry.get("user_id") and s.get("user_id") == entry["user_id"]):
+            sessions_list[i] = entry
+            replaced = True
+            break
+    if not replaced:
+        sessions_list.append(entry)
+    await set_setting("userbot_sessions", sessions_list)
+
+
+async def remove_userbot_session(session_id: str) -> bool:
+    sessions_list = get_userbot_sessions()
+    filtered = [s for s in sessions_list if s.get("id") != session_id]
+    if len(filtered) == len(sessions_list):
+        return False
+    await set_setting("userbot_sessions", filtered)
+    if get("active_session_id", "env_default") == session_id:
+        await set_setting("active_session_id", "env_default")
+    return True
