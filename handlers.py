@@ -50,6 +50,15 @@ _admin_sessions = {}
 
 # In-memory group edit state {(chat_id, user_id): {"action": "...", "deal_no": 123}}
 _group_edit_sessions = {}
+_deal_role_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_deal_role_lock(deal_no: int) -> asyncio.Lock:
+    lock = _deal_role_locks.get(deal_no)
+    if lock is None:
+        lock = asyncio.Lock()
+        _deal_role_locks[deal_no] = lock
+    return lock
 
 
 def _spawn(coro):
@@ -2186,57 +2195,190 @@ async def mm_dm_cmd(update, ctx):
     _spawn(service.init_instant_deal_room(ctx.application, deal))
 
 
+def _build_role_buttons(deal_no: int, buyer_id=None, seller_id=None) -> Optional[InlineKeyboardMarkup]:
+    """Build inline role buttons ONLY for unclaimed roles. Returns None when both roles are claimed."""
+    row = []
+    if not buyer_id:
+        b_id = emojis.get_custom_id("BUYER")
+        b_kw = {"style": "primary"}
+        if b_id:
+            b_kw["icon_custom_emoji_id"] = b_id
+        b_text = "Buyer" if b_id else "🛒 Buyer"
+        row.append(InlineKeyboardButton(b_text, callback_data=f"inst:role:buyer:{deal_no}", api_kwargs=b_kw))
+    if not seller_id:
+        s_id = emojis.get_custom_id("SELLER")
+        s_kw = {"style": "success"}
+        if s_id:
+            s_kw["icon_custom_emoji_id"] = s_id
+        s_text = "Seller" if s_id else "💼 Seller"
+        row.append(InlineKeyboardButton(s_text, callback_data=f"inst:role:seller:{deal_no}", api_kwargs=s_kw))
+    return InlineKeyboardMarkup([row]) if row else None
+
+
+async def _sync_role_ui(bot, deal: dict):
+    """Update the pinned role message in-place and clean up temporary join prompts once both roles are filled."""
+    chat_id = deal.get("group_chat_id")
+    if not chat_id:
+        return
+    dno = deal["deal_no"]
+    buyer_id = deal.get("buyer_id")
+    seller_id = deal.get("seller_id")
+    b_disp = f"@{esc(deal.get('buyer_username') or 'Buyer')}" if buyer_id else "<i>Waiting...</i>"
+    s_disp = f"@{esc(deal.get('seller_username') or 'Seller')}" if seller_id else "<i>Waiting...</i>"
+
+    kb = _build_role_buttons(dno, buyer_id=buyer_id, seller_id=seller_id)
+    if kb:
+        status_line = "Both parties, confirm your roles below:"
+    else:
+        status_line = "✅ <b>Both roles confirmed!</b>"
+
+    pinned_text = (
+        f"🤝 <b>Deal #{config.DEAL_ID_PREFIX}{dno}</b>\n\n"
+        f"Escrower: @{esc(settings.get_mm_username())}\n"
+        f"• 🛒 <b>Buyer:</b> {b_disp}\n"
+        f"• 💼 <b>Seller:</b> {s_disp}\n\n"
+        f"{status_line}"
+    )
+
+    pinned_id = deal.get("pinned_role_message_id")
+    if pinned_id:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=pinned_id,
+                text=pinned_text,
+                reply_markup=kb,
+                parse_mode=HTML,
+            )
+        except Exception:
+            pass
+
+    # If both roles are now claimed, delete any temporary join welcome prompt so chat stays clean
+    if buyer_id and seller_id:
+        welcome_id = deal.get("welcome_role_msg_id")
+        if welcome_id:
+            try:
+                await bot.delete_message(chat_id, welcome_id)
+            except Exception:
+                pass
+            await db.update_deal(deal["_id"], {"welcome_role_msg_id": None})
+
+
+async def _upsert_role_status_msg(bot, deal: dict, reply_to_msg, text: str):
+    """Send or edit a single role-claim status message instead of spamming repeated replies."""
+    chat_id = deal.get("group_chat_id")
+    existing_id = deal.get("role_status_msg_id")
+    if existing_id and chat_id:
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=existing_id, text=text, parse_mode=HTML)
+            return
+        except Exception:
+            pass
+    sent = await reply_to_msg.reply_text(text, parse_mode=HTML)
+    await db.update_deal(deal["_id"], {"role_status_msg_id": sent.message_id})
+
+
+async def _advance_after_roles_filled(bot, fresh: dict, reply_target):
+    """Once both Buyer & Seller exist, revoke invite and proceed to details prompt or summary card."""
+    await service.revoke_deal_invite(bot, fresh)
+    if fresh.get("status") != "instant_role_selection":
+        return
+
+    deal_no = fresh["deal_no"]
+    if fresh.get("details_filled"):
+        await db.update_deal(fresh["_id"], {"status": "instant_confirmation_pending"})
+        fresh["status"] = "instant_confirmation_pending"
+        buyer_tag = f"@{esc(fresh.get('buyer_username') or 'Buyer')}"
+        seller_tag = f"@{esc(fresh.get('seller_username') or 'Seller')}"
+        summary = texts.instant_deal_summary(fresh, buyer_tag, seller_tag)
+        kb = InlineKeyboardMarkup([
+            [
+                _btn("Confirm Deal", f"inst:confirm:{deal_no}", GREEN, icon=emojis.get_custom_id("SUCCESS")),
+                _btn("✏️ Edit Deal", f"editdeal:menu:{deal_no}", BLUE),
+            ]
+        ])
+        await reply_target.reply_text(summary, reply_markup=kb, parse_mode=HTML)
+    else:
+        p_msg = await reply_target.reply_text(texts.instant_deal_details_prompt(), parse_mode=HTML, link_preview_options=NO_PREVIEW)
+        await db.update_deal(fresh["_id"], {"status": "instant_details_pending", "details_prompt_msg_id": p_msg.message_id})
+
+
 async def instant_role_callback(update, ctx):
     q = update.callback_query
     user = q.from_user
     parts = q.data.split(":")  # inst:role:buyer:{deal_no}
     role, deal_no = parts[2], int(parts[3])
 
-    deal = await db.get_deal_by_no(deal_no)
-    if not deal:
-        await q.answer("Deal not found.", show_alert=True)
-        return
-
-    if deal.get("status") == "closed":
-        await q.answer("This deal is closed.", show_alert=True)
-        return
-
-    buyer_id = deal.get("buyer_id")
-    seller_id = deal.get("seller_id")
-
-    if role == "buyer":
-        if buyer_id and buyer_id != user.id:
-            await q.answer("Buyer role is already taken. Middleman can reassign via /buyer.", show_alert=True)
+    async with _get_deal_role_lock(deal_no):
+        deal = await db.get_deal_by_no(deal_no)
+        if not deal:
+            await q.answer("Deal not found.", show_alert=True)
             return
-        updates = {"buyer_id": user.id, "buyer_username": user.username or user.first_name}
-        if seller_id == user.id:
-            updates["seller_id"] = None
-            updates["seller_username"] = None
-        await db.update_deal(deal["_id"], updates)
-        await q.answer("You are registered as the Buyer!")
-        await q.message.reply_text(f"🛒 <b>Role Claimed:</b> @{esc(user.username or user.first_name)} is the <b>Buyer</b>.", parse_mode=HTML)
 
-    elif role == "seller":
-        if seller_id and seller_id != user.id:
-            await q.answer("Seller role is already taken. Middleman can reassign via /seller.", show_alert=True)
+        if deal.get("status") == "closed":
+            await q.answer("This deal is closed.", show_alert=True)
             return
-        updates = {"seller_id": user.id, "seller_username": user.username or user.first_name}
-        if buyer_id == user.id:
-            updates["buyer_id"] = None
-            updates["buyer_username"] = None
-        await db.update_deal(deal["_id"], updates)
-        await q.answer("You are registered as the Seller!")
-        await q.message.reply_text(f"💼 <b>Role Claimed:</b> @{esc(user.username or user.first_name)} is the <b>Seller</b>.", parse_mode=HTML)
 
-    # Check if both are now claimed
-    fresh = await db.get_deal_by_no(deal_no)
-    if fresh.get("buyer_id") and fresh.get("seller_id"):
-        # Auto-revoke invite link once buyer and seller are claimed
-        await service.revoke_deal_invite(ctx.bot, fresh)
+        if deal.get("status") not in ("instant_role_selection", "instant_details_pending", "instant_confirmation_pending"):
+            await q.answer("Roles are locked for this deal. Middleman can reassign via /buyer or /seller.", show_alert=True)
+            return
 
-        if fresh.get("status") == "instant_role_selection":
-            p_msg = await q.message.reply_text(texts.instant_deal_details_prompt(), parse_mode=HTML, link_preview_options=NO_PREVIEW)
-            await db.update_deal(fresh["_id"], {"status": "instant_details_pending", "details_prompt_msg_id": p_msg.message_id})
+        buyer_id = deal.get("buyer_id")
+        seller_id = deal.get("seller_id")
+
+        if role == "buyer":
+            if buyer_id == user.id:
+                await q.answer("You are already registered as the Buyer.")
+                return
+            if buyer_id and seller_id:
+                await q.answer("Both roles are already claimed. Middleman can reassign via /buyer or /seller.", show_alert=True)
+                return
+            if buyer_id and buyer_id != user.id:
+                await q.answer("Buyer role is already taken. Middleman can reassign via /buyer.", show_alert=True)
+                return
+            updates = {"buyer_id": user.id, "buyer_username": user.username or user.first_name}
+            if seller_id == user.id:
+                updates["seller_id"] = None
+                updates["seller_username"] = None
+            await db.update_deal(deal["_id"], updates)
+            await q.answer("You are registered as the Buyer!")
+            status_txt = f"🛒 <b>Role Claimed:</b> @{esc(user.username or user.first_name)} is the <b>Buyer</b>."
+
+        elif role == "seller":
+            if seller_id == user.id:
+                await q.answer("You are already registered as the Seller.")
+                return
+            if buyer_id and seller_id:
+                await q.answer("Both roles are already claimed. Middleman can reassign via /buyer or /seller.", show_alert=True)
+                return
+            if seller_id and seller_id != user.id:
+                await q.answer("Seller role is already taken. Middleman can reassign via /seller.", show_alert=True)
+                return
+            updates = {"seller_id": user.id, "seller_username": user.username or user.first_name}
+            if buyer_id == user.id:
+                updates["buyer_id"] = None
+                updates["buyer_username"] = None
+            await db.update_deal(deal["_id"], updates)
+            await q.answer("You are registered as the Seller!")
+            status_txt = f"💼 <b>Role Claimed:</b> @{esc(user.username or user.first_name)} is the <b>Seller</b>."
+        else:
+            await q.answer()
+            return
+
+        fresh = await db.get_deal_by_no(deal_no)
+        await _sync_role_ui(ctx.bot, fresh)
+        if fresh.get("buyer_id") and fresh.get("seller_id"):
+            b_disp = f"@{esc(fresh.get('buyer_username') or 'Buyer')}"
+            s_disp = f"@{esc(fresh.get('seller_username') or 'Seller')}"
+            await _upsert_role_status_msg(
+                ctx.bot,
+                fresh,
+                q.message,
+                f"✅ <b>Roles Confirmed:</b>\n• 🛒 <b>Buyer:</b> {b_disp}\n• 💼 <b>Seller:</b> {s_disp}",
+            )
+            await _advance_after_roles_filled(ctx.bot, fresh, q.message)
+        else:
+            await _upsert_role_status_msg(ctx.bot, fresh, q.message, status_txt)
 
 
 async def group_buyer_cmd(update, ctx):
@@ -2256,20 +2398,20 @@ async def group_buyer_cmd(update, ctx):
         await msg.reply_text("This deal is closed.")
         return
 
-    target = msg.reply_to_message.from_user
-    updates = {"buyer_id": target.id, "buyer_username": target.username or target.first_name}
-    if deal.get("seller_id") == target.id:
-        updates["seller_id"] = None
-        updates["seller_username"] = None
-    await db.update_deal(deal["_id"], updates)
-    await msg.reply_text(f"🛒 <b>Role Updated:</b> @{esc(target.username or target.first_name)} is now the <b>Buyer</b>.", parse_mode=HTML)
+    async with _get_deal_role_lock(deal["deal_no"]):
+        deal = await db.get_deal_by_no(deal["deal_no"])
+        target = msg.reply_to_message.from_user
+        updates = {"buyer_id": target.id, "buyer_username": target.username or target.first_name}
+        if deal.get("seller_id") == target.id:
+            updates["seller_id"] = None
+            updates["seller_username"] = None
+        await db.update_deal(deal["_id"], updates)
+        await msg.reply_text(f"🛒 <b>Role Updated:</b> @{esc(target.username or target.first_name)} is now the <b>Buyer</b>.", parse_mode=HTML)
 
-    fresh = await db.get_deal_by_no(deal["deal_no"])
-    if fresh.get("buyer_id") and fresh.get("seller_id"):
-        await service.revoke_deal_invite(ctx.bot, fresh)
-        if fresh.get("status") == "instant_role_selection":
-            p_msg = await msg.reply_text(texts.instant_deal_details_prompt(), parse_mode=HTML, link_preview_options=NO_PREVIEW)
-            await db.update_deal(fresh["_id"], {"status": "instant_details_pending", "details_prompt_msg_id": p_msg.message_id})
+        fresh = await db.get_deal_by_no(deal["deal_no"])
+        await _sync_role_ui(ctx.bot, fresh)
+        if fresh.get("buyer_id") and fresh.get("seller_id"):
+            await _advance_after_roles_filled(ctx.bot, fresh, msg)
 
 
 async def group_seller_cmd(update, ctx):
@@ -2289,20 +2431,20 @@ async def group_seller_cmd(update, ctx):
         await msg.reply_text("This deal is closed.")
         return
 
-    target = msg.reply_to_message.from_user
-    updates = {"seller_id": target.id, "seller_username": target.username or target.first_name}
-    if deal.get("buyer_id") == target.id:
-        updates["buyer_id"] = None
-        updates["buyer_username"] = None
-    await db.update_deal(deal["_id"], updates)
-    await msg.reply_text(f"💼 <b>Role Updated:</b> @{esc(target.username or target.first_name)} is now the <b>Seller</b>.", parse_mode=HTML)
+    async with _get_deal_role_lock(deal["deal_no"]):
+        deal = await db.get_deal_by_no(deal["deal_no"])
+        target = msg.reply_to_message.from_user
+        updates = {"seller_id": target.id, "seller_username": target.username or target.first_name}
+        if deal.get("buyer_id") == target.id:
+            updates["buyer_id"] = None
+            updates["buyer_username"] = None
+        await db.update_deal(deal["_id"], updates)
+        await msg.reply_text(f"💼 <b>Role Updated:</b> @{esc(target.username or target.first_name)} is now the <b>Seller</b>.", parse_mode=HTML)
 
-    fresh = await db.get_deal_by_no(deal["deal_no"])
-    if fresh.get("buyer_id") and fresh.get("seller_id"):
-        await service.revoke_deal_invite(ctx.bot, fresh)
-        if fresh.get("status") == "instant_role_selection":
-            p_msg = await msg.reply_text(texts.instant_deal_details_prompt(), parse_mode=HTML, link_preview_options=NO_PREVIEW)
-            await db.update_deal(fresh["_id"], {"status": "instant_details_pending", "details_prompt_msg_id": p_msg.message_id})
+        fresh = await db.get_deal_by_no(deal["deal_no"])
+        await _sync_role_ui(ctx.bot, fresh)
+        if fresh.get("buyer_id") and fresh.get("seller_id"):
+            await _advance_after_roles_filled(ctx.bot, fresh, msg)
 
 
 async def buyer_confirm_deal_cb(update, ctx):
@@ -2322,8 +2464,12 @@ async def buyer_confirm_deal_cb(update, ctx):
         await q.answer("Only the designated Buyer can confirm this deal.", show_alert=True)
         return
 
-    if deal.get("status") in ("buyer_confirmed", "deal_confirmed", "active"):
+    if deal.get("status") not in ("instant_confirmation_pending", "instant_details_pending", "instant_role_selection"):
         await q.answer("Deal is already confirmed!", show_alert=True)
+        return
+
+    if not deal.get("buyer_id") or not deal.get("seller_id"):
+        await q.answer("Both Buyer and Seller roles must be claimed before confirming.", show_alert=True)
         return
 
     await q.answer("Deal confirmed!")
@@ -2384,6 +2530,10 @@ async def mm_proceed_payment_cb(update, ctx):
         await q.answer("This deal is closed.", show_alert=True)
         return
 
+    if deal.get("status") in ("deal_confirmed", "payment_pending", "active", "held", "released", "completed"):
+        await q.answer("Payment instructions were already sent!", show_alert=True)
+        return
+
     await q.answer("Proceeding to payment!")
     await db.update_deal(deal["_id"], {"status": "deal_confirmed", "mm_approved_at": utcnow()})
 
@@ -2421,7 +2571,7 @@ async def mm_proceed_payment_cb(update, ctx):
         )
     else:
         # Step 2: Consolidated INR payment card with immediate action button
-        upi_id = settings.get("upi_id", config.DEFAULT_UPI_ID) or f"Contact @{config.MM_USERNAME} for UPI ID"
+        upi_id = settings.get("upi_id", config.DEFAULT_UPI_ID) or f"Contact @{settings.get_mm_username()} for UPI ID"
         buyer_kb = InlineKeyboardMarkup([
             [_btn("✅ I've sent the payment", f"inst:buyer_paid:{deal_no}", GREEN, icon=emojis.get_custom_id("SUCCESS"))],
             [_btn("✏️ Edit Amount / Payment", f"editamt:start:{deal_no}", BLUE)],
@@ -2500,7 +2650,7 @@ async def instant_crypto_callback(update, ctx):
         addr = settings.get_crypto_wallet(coin_key)
 
         if not addr:
-            await q.answer(f"⚠️ No wallet configured for {info.get('name', coin_key)}. Contact @{config.MM_USERNAME}", show_alert=True)
+            await q.answer(f"⚠️ No wallet configured for {info.get('name', coin_key)}. Contact @{settings.get_mm_username()}", show_alert=True)
             return
 
         await q.answer()
@@ -2535,18 +2685,24 @@ async def payment_sent_cb(update, ctx):
 
     if action == "buyer_paid":
         # Buyer reports they sent payment
-        if q.from_user.id != deal.get("buyer_id") and not _is_mm(q.from_user.id):
+        if q.from_user.id != deal.get("buyer_id") and not _is_mm(q.from_user.id, q.from_user.username):
             await q.answer("Only the buyer can report payment.", show_alert=True)
             return
         await q.answer("Payment reported!")
         await db.update_deal(deal["_id"], {"buyer_payment_confirmed": True, "buyer_paid_at": utcnow()})
+        try:
+            await q.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Payment Reported", callback_data="noop")]
+            ]))
+        except Exception:
+            pass
 
         buyer_tag = f"@{esc(deal.get('buyer_username') or 'Buyer')}"
         mm_kb = _kb(_btn("🛡️ Verify Payment Received", f"inst:mm_paid:{deal_no}", GREEN, icon=emojis.get_custom_id("MONEY")))
         await q.message.reply_text(
             f"⏳ <b>Payment Reported</b>\n\n"
             f"{buyer_tag} reported payment sent.\n"
-            f"Waiting for escrower @{config.MM_USERNAME} to verify receipt.",
+            f"Waiting for escrower @{esc(settings.get_mm_username())} to verify receipt.",
             reply_markup=mm_kb,
             parse_mode=HTML,
         )
@@ -2555,13 +2711,19 @@ async def payment_sent_cb(update, ctx):
     # Legacy: "paid_sent" fallback
     await q.answer("Payment reported!")
     await db.update_deal(deal["_id"], {"buyer_payment_confirmed": True, "buyer_paid_at": utcnow()})
+    try:
+        await q.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Payment Reported", callback_data="noop")]
+        ]))
+    except Exception:
+        pass
 
     buyer_tag = f"@{esc(deal.get('buyer_username') or 'Buyer')}"
     mm_kb = _kb(_btn("🛡️ Verify Payment Received", f"inst:mm_paid:{deal_no}", GREEN, icon=emojis.get_custom_id("MONEY")))
     await q.message.reply_text(
         f"⏳ <b>Payment Reported</b>\n\n"
         f"{buyer_tag} reported payment sent.\n"
-        f"Waiting for escrower @{config.MM_USERNAME} to verify receipt.",
+        f"Waiting for escrower @{esc(settings.get_mm_username())} to verify receipt.",
         reply_markup=mm_kb,
         parse_mode=HTML,
     )
@@ -2583,7 +2745,23 @@ async def mm_confirm_payment_cb(update, ctx):
         await q.answer("Deal is closed.", show_alert=True)
         return
 
+    if deal.get("status") in ("active", "held", "released", "completed") or deal.get("payment_status") == "confirmed":
+        await q.answer("Payment is already verified and TAT is active!", show_alert=True)
+        try:
+            await q.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Payment Verified", callback_data="noop")]
+            ]))
+        except Exception:
+            pass
+        return
+
     await q.answer("Payment verified!")
+    try:
+        await q.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Payment Verified", callback_data="noop")]
+        ]))
+    except Exception:
+        pass
     tat_secs = deal.get("tat_seconds")
     if not tat_secs or tat_secs <= 0:
         await q.message.reply_text(
@@ -2672,6 +2850,9 @@ async def begin_cmd(update, ctx):
         await msg.reply_text("❌ This deal is closed.")
         return
 
+    if deal.get("status") == "active" or deal.get("payment_status") == "confirmed":
+        await msg.reply_text("ℹ️ Payment is already confirmed and TAT countdown is active.")
+        return
     tat_secs = deal.get("tat_seconds")
     if not tat_secs or tat_secs <= 0:
         await msg.reply_text(
@@ -2774,7 +2955,7 @@ async def hold_cmd(update, ctx):
         "hold",
         deal_id=str(deal.get("deal_no", "")),
         title=new_title,
-        mm=config.MM_USERNAME,
+        mm=settings.get_mm_username(),
         buyer=b_tag,
         seller=s_tag,
         amount=amt,
@@ -2826,7 +3007,7 @@ async def _resume_held_deal(bot, deal, chat_id: int, actor_id: int):
     deadline_info = f"\nTurnaround time resumed (ends {fmt_dt(upd['tat_deadline'])})." if "tat_deadline" in upd else ""
     text = (
         f"🔓 <b>DEAL RESUMED</b>\n\n"
-        f"Deal #{deal_no} has been taken off hold by @{config.MM_USERNAME}.\n"
+        f"Deal #{deal_no} has been taken off hold by @{esc(settings.get_mm_username())}.\n"
         f"Status: <b>{target_status.replace('_', ' ').title()}</b>"
         f"{deadline_info}"
     )
@@ -2884,7 +3065,7 @@ async def release_cmd(update, ctx):
         "release",
         deal_id=str(deal.get("deal_no", "")),
         title=new_title,
-        mm=config.MM_USERNAME,
+        mm=settings.get_mm_username(),
         buyer=b_tag,
         seller=s_tag,
         amount=amt,
@@ -2969,7 +3150,7 @@ async def deal_close_callback(update, ctx):
         closure_text = settings.render_template(
             "deal_closure",
             deal_id=str(deal_no),
-            mm=config.MM_USERNAME,
+            mm=settings.get_mm_username(),
         )
         await q.edit_message_text("🚪 <b>Deal Closed.</b>", parse_mode=HTML)
         await safe_send(ctx.bot, deal["group_chat_id"], closure_text)
@@ -2989,6 +3170,10 @@ async def paid_cmd(update, ctx):
 
     if deal.get("status") == "closed":
         await msg.reply_text("This deal is closed.")
+        return
+
+    if deal.get("status") == "active" or deal.get("payment_status") == "confirmed":
+        await msg.reply_text("ℹ️ Payment is already confirmed and TAT countdown is active.")
         return
 
     tat_secs = deal.get("tat_seconds")
@@ -3041,7 +3226,7 @@ async def complete_cmd(update, ctx):
     await msg.reply_text(
         f"📢 <b>Forward Vouch to Channel?</b>\n\n"
         f"Destination: <code>{esc(str(vouch_target))}</code>\n"
-        f"<i>(Only middleman @{config.MM_USERNAME} can confirm)</i>",
+        f"<i>(Only middleman @{esc(settings.get_mm_username())} can confirm)</i>",
         reply_markup=fwd_kb,
         parse_mode=HTML,
     )
@@ -3052,7 +3237,7 @@ async def vouch_callback(update, ctx):
     q = update.callback_query
     user = q.from_user
     if not _is_mm(user.id, user.username):
-        await q.answer(f"⚠️ Visible only to middleman: only @{config.MM_USERNAME} can confirm forwarding.", show_alert=True)
+        await q.answer(f"⚠️ Visible only to middleman: only @{settings.get_mm_username()} can confirm forwarding.", show_alert=True)
         return
 
     parts = q.data.split(":")
@@ -3123,10 +3308,14 @@ def is_matching_vouch(text: str, deal: dict) -> bool:
         return False
 
     t_clean = text.lower().strip()
-    mm_name = config.MM_USERNAME.lower().lstrip("@")
+    mm_names = {
+        n.lower().lstrip("@")
+        for n in [settings.get_mm_username(), config.MM_USERNAME] + list(settings.get_owner_accounts())
+        if n
+    }
 
     # 1. Must mention middleman
-    if mm_name not in t_clean and f"@{mm_name}" not in t_clean:
+    if not any(m in t_clean or f"@{m}" in t_clean for m in mm_names):
         return False
 
     # 2. Must contain an explicit vouch action word
@@ -4034,7 +4223,7 @@ async def on_chat_member_update(update, ctx):
                 ctx.bot,
                 chat.id,
                 f"⚠️ {user_mention(new_user.id, new_user.username, new_user.first_name)} joined, but Buyer & Seller roles are already confirmed.\n"
-                f"Participant has been muted. Approval from Middleman @{config.MM_USERNAME} required to participate.",
+                f"Participant has been muted. Approval from Middleman @{esc(settings.get_mm_username())} required to participate.",
             )
             return
         else:
@@ -4042,32 +4231,34 @@ async def on_chat_member_update(update, ctx):
             await service.revoke_deal_invite(ctx.bot, deal)
             return
 
-    # Welcoming message prompting for role
+    # If this user already holds one of the roles, don't prompt them again
+    if new_user.id in (buyer_id, seller_id):
+        return
+
+    if deal.get("status") not in ("instant_role_selection", "instant_details_pending", "instant_confirmation_pending"):
+        return
+
+    # Welcoming message prompting only for unclaimed role(s), replacing prior temporary prompt
     mention = user_mention(new_user.id, new_user.username, new_user.first_name)
     dno = deal["deal_no"]
-    b_id = emojis.get_custom_id("BUYER")
-    s_id = emojis.get_custom_id("SELLER")
-    b_kw = {"style": "primary"}
-    if b_id:
-        b_kw["icon_custom_emoji_id"] = b_id
-    s_kw = {"style": "success"}
-    if s_id:
-        s_kw["icon_custom_emoji_id"] = s_id
-    b_text = "Buyer" if b_id else "🛒 Buyer"
-    s_text = "Seller" if s_id else "💼 Seller"
-    kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(b_text, callback_data=f"inst:role:buyer:{dno}", api_kwargs=b_kw),
-            InlineKeyboardButton(s_text, callback_data=f"inst:role:seller:{dno}", api_kwargs=s_kw),
-        ]
-    ])
-    await safe_send(
+    kb = _build_role_buttons(dno, buyer_id=buyer_id, seller_id=seller_id)
+    if not kb:
+        return
+    old_welcome_id = deal.get("welcome_role_msg_id")
+    if old_welcome_id:
+        try:
+            await ctx.bot.delete_message(chat.id, old_welcome_id)
+        except Exception:
+            pass
+    sent = await safe_send(
         ctx.bot,
         chat.id,
         f"🤝 <b>Deal #{config.DEAL_ID_PREFIX}{dno}</b>\n\n"
         f"{mention}, select your role below:",
         reply_markup=kb,
     )
+    if sent:
+        await db.update_deal(deal["_id"], {"welcome_role_msg_id": sent.message_id})
 
 
 # ------------------------------------------------------------------ Message Routers
@@ -4195,8 +4386,14 @@ async def on_group_message(update, ctx):
             await safe_send(ctx.bot, chat_id, summary, reply_markup=kb)
             return
 
-    # Payment sent reply: "Yes" or "Confirm"
-    if status in ("payment_pending", "deal_confirmed") and text.lower() in ("yes", "confirm", "sent", "paid"):
+    # Payment sent reply: "Yes" or "Confirm" (buyer or MM only, once)
+    if (
+        status in ("payment_pending", "deal_confirmed")
+        and not deal.get("buyer_payment_confirmed")
+        and text.lower() in ("yes", "confirm", "sent", "paid")
+        and (msg.from_user.id == deal.get("buyer_id") or _is_mm(msg.from_user.id, msg.from_user.username))
+    ):
+        await db.update_deal(deal["_id"], {"buyer_payment_confirmed": True, "buyer_paid_at": utcnow()})
         mm_kb = _kb(_btn("💰 Confirm Payment Received", f"inst:mm_paid:{deal['deal_no']}", GREEN))
         await msg.reply_text(texts.payment_pending_acknowledgement(), reply_markup=mm_kb, parse_mode=HTML)
         return
@@ -4214,7 +4411,8 @@ async def on_group_message(update, ctx):
             fee_raw = texts.resolve_deal_fee(amt_val, curr, custom_fee=deal.get("custom_fee"))
             fee_val, fee_disp, tot_val, tot_disp = texts.calculate_fee_details(amt_val, fee_raw, curr)
 
-            await db.update_deal(deal["_id"], {
+            both_roles_ready = bool(deal.get("buyer_id") and deal.get("seller_id"))
+            upd_fields = {
                 "deal_type": traced["deal_type"],
                 "purpose": traced["deal_type"],
                 "tat": traced["tat"],
@@ -4225,9 +4423,22 @@ async def on_group_message(update, ctx):
                 "payment_network": traced["payment_network"],
                 "custom_fee": fee_disp,
                 "total_amount": str(tot_val),
-                "status": "instant_confirmation_pending",
+                "details_filled": True,
                 "draft_details": None,
-            })
+            }
+            if both_roles_ready:
+                upd_fields["status"] = "instant_confirmation_pending"
+            await db.update_deal(deal["_id"], upd_fields)
+
+            if not both_roles_ready:
+                # Roles aren't both claimed yet: save details silently & wait for roles
+                if not deal.get("details_saved_notice_sent"):
+                    await db.update_deal(deal["_id"], {"details_saved_notice_sent": True})
+                    await msg.reply_text(
+                        "✅ <b>Deal details saved!</b>\nWaiting for both parties to select their <b>Buyer / Seller</b> roles above.",
+                        parse_mode=HTML,
+                    )
+                return
 
             fresh = await db.get_deal_by_no(deal_no)
             buyer_tag = f"@{esc(fresh.get('buyer_username') or 'Buyer')}"
@@ -4283,7 +4494,7 @@ async def on_group_message(update, ctx):
             await msg.reply_text(
                 f"⭐ <b>Vouch Detected!</b>\n\n"
                 f"Forward this vouch message to <code>{esc(str(vouch_target))}</code>?\n"
-                f"<i>(Only middleman @{config.MM_USERNAME} can confirm)</i>",
+                f"<i>(Only middleman @{esc(settings.get_mm_username())} can confirm)</i>",
                 reply_markup=vouch_kb,
                 parse_mode=HTML,
             )

@@ -706,6 +706,123 @@ def run_tests():
     settings._cache["alt_accounts"] = orig_alts
     print("✓ Multi-session switching, auto-fallback, owner @username, and optional alt GC tags verified.")
 
+    # 26. Anti-Spam Role Claiming, Duplicate Tap Guards & Dynamic MM Username
+    print("\n--- 26. Testing Anti-Spam Role Claiming & Duplicate Tap Guards ---")
+    import database as db
+    import service
+
+    async def _test_role_antispam():
+        # Verify dynamic _build_role_buttons hides claimed roles
+        kb_both = handlers._build_role_buttons(192, buyer_id=None, seller_id=None)
+        assert kb_both is not None and len(kb_both.inline_keyboard[0]) == 2
+        kb_seller_only = handlers._build_role_buttons(192, buyer_id=101, seller_id=None)
+        assert kb_seller_only is not None and len(kb_seller_only.inline_keyboard[0]) == 1
+        assert "seller" in kb_seller_only.inline_keyboard[0][0].callback_data
+        kb_none = handlers._build_role_buttons(192, buyer_id=101, seller_id=202)
+        assert kb_none is None
+
+        # Simulate repeated clicks on Buyer button by same user (like the reported screenshot)
+        fake_deal = {
+            "_id": "deal_192",
+            "deal_no": 192,
+            "status": "instant_role_selection",
+            "group_chat_id": -100192,
+            "pinned_role_message_id": 10,
+            "buyer_id": None,
+            "buyer_username": None,
+            "seller_id": None,
+            "seller_username": None,
+        }
+        replies = []
+        edits = []
+
+        class _FakeMsg:
+            def __init__(self, mid=10):
+                self.message_id = mid
+                self.chat_id = -100192
+
+            async def reply_text(self, text, **kw):
+                replies.append(text)
+                return _FakeMsg(mid=100 + len(replies))
+
+        class _FakeBot:
+            async def edit_message_text(self, chat_id=None, message_id=None, text=None, **kw):
+                edits.append((message_id, text))
+
+            async def delete_message(self, chat_id, msg_id):
+                pass
+
+        class _FakeUser:
+            def __init__(self, uid, un):
+                self.id = uid
+                self.username = un
+                self.first_name = un
+
+        class _FakeQ:
+            def __init__(self, uid, un, data):
+                self.from_user = _FakeUser(uid, un)
+                self.data = data
+                self.message = _FakeMsg()
+                self.answers = []
+
+            async def answer(self, text="", **kw):
+                self.answers.append(text)
+
+        orig_get = db.get_deal_by_no
+        orig_upd = db.update_deal
+        orig_revoke = service.revoke_deal_invite
+
+        async def _fake_get_deal_by_no(dno):
+            return dict(fake_deal) if dno == 192 else None
+
+        async def _fake_update_deal(did, updates):
+            fake_deal.update(updates)
+
+        async def _fake_revoke(bot, deal):
+            return None
+
+        db.get_deal_by_no = _fake_get_deal_by_no
+        db.update_deal = _fake_update_deal
+        service.revoke_deal_invite = _fake_revoke
+        try:
+            ctx = type("Ctx", (), {"bot": _FakeBot()})()
+            # User 1 taps Buyer 5 times in a row!
+            for _ in range(5):
+                q = _FakeQ(101, "Ofcs69", "inst:role:buyer:192")
+                upd = type("Upd", (), {"callback_query": q})()
+                await handlers.instant_role_callback(upd, ctx)
+
+            # Only ONE role status reply should ever be sent (not 5!)
+            assert len(replies) == 1, f"Expected 1 reply on 5 repeated taps, got {len(replies)}: {replies}"
+            assert fake_deal["buyer_id"] == 101
+
+            # User 2 taps Seller -> edits the single role status msg + sends details prompt once
+            q2 = _FakeQ(202, "SellerUser", "inst:role:seller:192")
+            await handlers.instant_role_callback(type("Upd", (), {"callback_query": q2})(), ctx)
+            assert fake_deal["seller_id"] == 202
+            assert fake_deal["status"] == "instant_details_pending"
+            assert len(replies) == 2  # 1 role status + 1 details prompt (no extra spam)
+
+            # Further taps by either user after both roles claimed are rejected with zero new messages
+            q3 = _FakeQ(101, "Ofcs69", "inst:role:seller:192")
+            await handlers.instant_role_callback(type("Upd", (), {"callback_query": q3})(), ctx)
+            assert len(replies) == 2
+            assert "already claimed" in q3.answers[-1].lower()
+        finally:
+            db.get_deal_by_no = orig_get
+            db.update_deal = orig_upd
+            service.revoke_deal_invite = orig_revoke
+
+    asyncio.run(_test_role_antispam())
+
+    # Dynamic MM username reflected in texts & vouch detection
+    settings._cache["active_owner_username"] = "new_owner_mm"
+    assert "@new_owner_mm" in texts.welcome()
+    assert "@new_owner_mm" in texts.payment_pending_acknowledgement()
+    assert handlers.is_matching_vouch("Vouch @new_owner_mm for MM'd 5005 INR", sample_deal)
+    settings._cache["active_owner_username"] = orig_active_owner
+    print("✓ Anti-spam role claiming, duplicate tap guards & dynamic MM username verified.")
+
     print("\n===================================")
     print("🎉 ALL TEST SUITE ASSERTIONS PASSED!")
     print("===================================")

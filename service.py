@@ -164,7 +164,9 @@ async def init_instant_deal_room(app, deal):
 
     welcome_text = (
         f"🤝 <b>Deal #{config.DEAL_ID_PREFIX}{dno}</b>\n\n"
-        f"Escrower: @{settings.get_mm_username()}\n\n"
+        f"Escrower: @{esc(settings.get_mm_username())}\n"
+        "• 🛒 <b>Buyer:</b> <i>Waiting...</i>\n"
+        "• 💼 <b>Seller:</b> <i>Waiting...</i>\n\n"
         "Both parties, confirm your roles below:"
     )
 

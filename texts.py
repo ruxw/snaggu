@@ -10,6 +10,10 @@ from utils import fmt_dt, fmt_duration, get_currency_symbol, user_mention
 MM = f"@{config.MM_USERNAME}"
 
 
+def _mm_tag() -> str:
+    return f"@{settings.get_mm_username().lstrip('@')}"
+
+
 def deal_label(deal) -> str:
     return f"#{config.DEAL_ID_PREFIX}{deal['deal_no']}"
 
@@ -17,7 +21,7 @@ def deal_label(deal) -> str:
 def welcome() -> str:
     return (
         f"🛡️ <b>Official Escrow Service</b>\n\n"
-        f"Escrower: <b>{MM}</b>\n\n"
+        f"Escrower: <b>{esc(_mm_tag())}</b>\n\n"
         "• Tap <b>Start Deal</b> or send /deal to begin\n"
         "• Tap <b>Support / Chat</b> to reach the escrower directly"
     )
@@ -117,7 +121,7 @@ def summary_text(d) -> str:
         "🤝 <b>DEAL SUMMARY</b>\n\n"
         f"👤 <b>Buyer:</b> @{esc(d['buyer_username'])}\n"
         f"👤 <b>Seller:</b> @{esc(d['seller_username'])}\n"
-        f"🛡️ <b>Escrower:</b> {MM}\n\n"
+        f"🛡️ <b>Escrower:</b> {esc(_mm_tag())}\n\n"
         f"📦 <b>Item:</b> {esc(d['purpose'])}\n"
         f"💰 <b>Amount:</b> {_amount(d)}\n"
         f"⏱ <b>TAT:</b> {fmt_duration(d['tat_seconds'])}\n"
@@ -135,7 +139,7 @@ def request_text(d) -> str:
     return (
         "🤝 <b>NEW DEAL REQUEST</b>\n\n"
         f"👤 <b>From:</b> @{esc(d['initiator_username'])} ({role})\n"
-        f"🛡️ <b>Escrower:</b> {MM}\n\n"
+        f"🛡️ <b>Escrower:</b> {esc(_mm_tag())}\n\n"
         f"📦 <b>Item:</b> {esc(d['purpose'])}\n"
         f"💰 <b>Amount:</b> {_amount(d)}\n"
         f"⏱ <b>TAT:</b> {fmt_duration(d['tat_seconds'])}\n"
@@ -178,7 +182,7 @@ def expiry_text(d) -> str:
     s_un = d.get("seller_username")
     buyer_m = f"@{esc(b_un)}" if b_un else user_mention(d.get("buyer_id", 0), "Buyer")
     seller_m = f"@{esc(s_un)}" if s_un else user_mention(d.get("seller_id", 0), "Seller")
-    mm_m = f"@{esc(config.MM_USERNAME.lstrip('@'))}"
+    mm_m = esc(_mm_tag())
     dno = d.get("deal_no", "")
 
     return (
@@ -195,7 +199,7 @@ def expiry_text(d) -> str:
 def livechat_welcome() -> str:
     return (
         "💬 <b>Support & Live Chat</b>\n\n"
-        f"Send your message directly to Escrower {MM}.\n"
+        f"Send your message directly to Escrower {esc(_mm_tag())}.\n"
         "All replies will be delivered directly here."
     )
 
@@ -255,7 +259,7 @@ def instant_deal_summary(d: dict, buyer_tag: str, seller_tag: str) -> str:
 
 
 def buyer_confirmed_wait_mm_text(buyer_tag: str) -> str:
-    mm_tag = f"@{config.MM_USERNAME.lstrip('@')}"
+    mm_tag = esc(_mm_tag())
     return (
         f"✅ {buyer_tag} confirmed the deal.\n\n"
         f"{mm_tag}, review and confirm to proceed to payment."
@@ -312,7 +316,7 @@ def payment_verification_text(buyer_tag: str) -> str:
 
 
 def payment_pending_acknowledgement() -> str:
-    return f"⏳ Waiting for escrower {MM} to verify payment receipt."
+    return f"⏳ Waiting for escrower {esc(_mm_tag())} to verify payment receipt."
 
 
 # ------------------------------------------------------------- Stats
@@ -323,7 +327,7 @@ def stats_display(s: dict) -> str:
         f"• Active Deals: <b>{s['active_deals']}</b>\n"
         f"• Completed Deals: <b>{s['completed_deals']}</b>\n"
         f"• Total Users: <b>{s['total_users']}</b>\n\n"
-        f"🛡️ <b>Escrower:</b> {MM}"
+        f"🛡️ <b>Escrower:</b> {esc(_mm_tag())}"
     )
 
 
@@ -333,7 +337,7 @@ def exchange_summary_text(d: dict, initiator_username: str) -> str:
         "🔄 <b>EXCHANGE SUMMARY</b>\n\n"
         f"👤 <b>Initiator:</b> @{esc(initiator_username)}\n"
         f"👤 <b>Counterparty:</b> @{esc(d.get('ex_cp', ''))}\n"
-        f"🛡️ <b>Escrower:</b> {MM}\n\n"
+        f"🛡️ <b>Escrower:</b> {esc(_mm_tag())}\n\n"
         f"📤 <b>Giving:</b> {esc(d.get('ex_give_amount', ''))}\n"
         f"📥 <b>Receiving:</b> {esc(d.get('ex_receive_amount', ''))}\n"
         f"⏱ <b>TAT:</b> {fmt_duration(d.get('ex_tat_seconds', 3600))}\n"

@@ -188,7 +188,12 @@ async def add_session_from_string(session_str: str, label: str = None) -> dict:
     if not cleaned:
         raise ValueError("Session string cannot be empty.")
 
-    temp = TelegramClient(StringSession(cleaned), config.API_ID, config.API_HASH)
+    try:
+        sess_obj = StringSession(cleaned)
+    except Exception:
+        raise ValueError("Invalid StringSession format.")
+
+    temp = TelegramClient(sess_obj, config.API_ID, config.API_HASH)
     await asyncio.wait_for(temp.connect(), timeout=25)
     try:
         if not await temp.is_user_authorized():
@@ -381,16 +386,25 @@ def list_session_statuses() -> List[dict]:
     return out
 
 
-async def _promote_with_rank(c: TelegramClient, peer, target_ent, rank: str, rights: types.ChatAdminRights):
+async def _promote_with_rank(c: TelegramClient, peer, target_ent, rank: str, rights: types.ChatAdminRights) -> bool:
     """Best-effort invite + promote a user with a custom admin rank/tag (max 16 chars)."""
     clean_rank = (rank or "MM").strip()[:16] or "MM"
+    invited = True
     try:
         await c(functions.channels.InviteToChannelRequest(channel=peer, users=[target_ent]))
     except Exception as e:
-        log.info("Direct invite skipped/already in group: %s", e)
+        err_up = str(e).upper()
+        if "ALREADY" in err_up or "PARTICIPANT" in err_up:
+            invited = True
+        else:
+            invited = False
+            log.info("Direct invite skipped (privacy/contact restriction): %s", e)
+    if not invited:
+        return False
     await c(functions.channels.EditAdminRequest(
         channel=peer, user_id=target_ent, admin_rights=rights, rank=clean_rank
     ))
+    return True
 
 
 async def _set_own_tag(c: TelegramClient, peer, rank: str = "MM"):
@@ -504,6 +518,7 @@ async def _create_deal_group_with_client(
 
 async def create_deal_group(title: str, bot_username: str, invite_users: list = None) -> GroupInfo:
     """Create a deal group using the active session, with optional auto-fallback on Telegram limits."""
+    global active_session_id, client, mm_user_id
     primary_c = _get_client(active_session_id)
     if not primary_c:
         raise RuntimeError("No userbot session is connected.")
@@ -521,6 +536,14 @@ async def create_deal_group(title: str, bot_username: str, invite_users: list = 
             try:
                 info = await _create_deal_group_with_client(alt_c, sid, title, bot_username, invite_users)
                 log.info("Fallback session '%s' created deal group %s successfully.", sid, info.chat_id)
+                # Switch active session to the healthy fallback so subsequent GCs don't keep hitting the limit
+                active_session_id = sid
+                client = alt_c
+                mm_user_id = (_client_meta.get(sid) or {}).get("user_id")
+                try:
+                    await settings.set_setting("active_session_id", sid)
+                except Exception:
+                    pass
                 return info
             except Exception as alt_err:
                 log.warning("Fallback session '%s' also failed: %s", sid, alt_err)
@@ -550,7 +573,14 @@ async def promote_gc_account(chat_id: int, user_id: int, username: str = None, s
 
     try:
         peer = await c.get_input_entity(chat_id)
-        uent = await c.get_input_entity(user_id)
+        uent = None
+        if un_lower:
+            try:
+                uent = await c.get_input_entity(un_lower)
+            except Exception:
+                uent = None
+        if uent is None:
+            uent = await c.get_input_entity(user_id)
         await c(functions.channels.EditAdminRequest(
             channel=peer, user_id=uent, admin_rights=OWNER_RIGHTS, rank=target_tag[:16]
         ))
@@ -733,30 +763,39 @@ async def get_recent_messages(chat_id: int, limit: int = 60, session_id: str = N
 
 
 async def delete_deal_group(chat_id: int, session_id: str = None) -> bool:
-    """Permanently delete / destroy a deal group using the creator userbot account (or active fallback)."""
-    c = _get_client(session_id)
-    if not c or not c.is_connected():
-        log.warning("Userbot client is not connected; cannot delete deal group %s", chat_id)
+    """Permanently delete / destroy a deal group using the creator userbot account (or any connected fallback)."""
+    candidates = []
+    preferred = _get_client(session_id)
+    if preferred and preferred.is_connected():
+        candidates.append(preferred)
+    for c in _clients.values():
+        if c and c.is_connected() and c not in candidates:
+            candidates.append(c)
+
+    if not candidates:
+        log.warning("No userbot client connected; cannot delete deal group %s", chat_id)
         return False
-    try:
-        peer = None
+
+    for c in candidates:
         try:
-            peer = await c.get_input_entity(chat_id)
-        except Exception:
+            peer = None
             try:
-                entity = await c.get_entity(chat_id)
-                peer = await c.get_input_entity(entity)
-            except Exception as e2:
-                log.warning("Could not resolve input entity for %s: %s", chat_id, e2)
+                peer = await c.get_input_entity(chat_id)
+            except Exception:
+                try:
+                    entity = await c.get_entity(chat_id)
+                    peer = await c.get_input_entity(entity)
+                except Exception:
+                    pass
 
-        if not peer:
-            cid_str = str(chat_id)
-            real_id = int(cid_str[4:]) if cid_str.startswith("-100") else abs(int(chat_id))
-            peer = types.InputChannel(channel_id=real_id, access_hash=0)
+            if not peer:
+                cid_str = str(chat_id)
+                real_id = int(cid_str[4:]) if cid_str.startswith("-100") else abs(int(chat_id))
+                peer = types.InputChannel(channel_id=real_id, access_hash=0)
 
-        await c(functions.channels.DeleteChannelRequest(channel=peer))
-        log.info("Permanently destroyed and deleted deal group %s via userbot", chat_id)
-        return True
-    except Exception as e:
-        log.warning("Could not delete group %s via userbot: %s", chat_id, e)
-        return False
+            await c(functions.channels.DeleteChannelRequest(channel=peer))
+            log.info("Permanently destroyed and deleted deal group %s via userbot", chat_id)
+            return True
+        except Exception as e:
+            log.warning("Delete attempt for group %s failed on one session: %s", chat_id, e)
+    return False

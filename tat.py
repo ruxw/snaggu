@@ -8,6 +8,7 @@ from pymongo import ReturnDocument
 import config
 import database as db
 import service
+import settings
 from utils import utcnow
 
 log = logging.getLogger(__name__)
@@ -89,7 +90,7 @@ async def check_month_end_report(app):
 
             report_lines = [
                 f"🎉 <b>Top Users of {prev_month_name}</b>\n",
-                f"🎁 <i>Monthly reward time! Top dealers and referrals get a gift from @{config.MM_USERNAME}:</i>\n",
+                f"🎁 <i>Monthly reward time! Top dealers and referrals get a gift from @{settings.get_mm_username()}:</i>\n",
                 "🏆 <b>Top 10 Deal Makers:</b>",
             ]
             if not top_dealers:
@@ -107,7 +108,7 @@ async def check_month_end_report(app):
                     name = f"@{u['username'].lstrip('@')}" if u and u.get("username") else (u.get("first_name") if u and u.get("first_name") else "Member")
                     report_lines.append(f"{i}. {name} — {cnt} Referral{'s' if cnt != 1 else ''}")
 
-            report_lines.append(f"\n✨ Middleman @{config.MM_USERNAME} can now send rewards to the winners!")
+            report_lines.append(f"\n✨ Middleman @{settings.get_mm_username()} can now send rewards to the winners!")
             report_text = "\n".join(report_lines)
 
             await service._dm_mm(app.bot, report_text)
